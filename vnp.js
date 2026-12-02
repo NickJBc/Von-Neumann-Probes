@@ -37,7 +37,48 @@ const RALLY_RADIUS = 260;
 const RALLY_RADIUS2 = RALLY_RADIUS * RALLY_RADIUS;
 const RALLY_FRACTION = 0.65;
 const RALLY_TIMEOUT = 22;
-const WARP_CHARGE_TIME = 5.5;
+const WARP_CHARGE_TIME = 5.5;   // charge time when energy == the jump's need
+const WARP_CHARGE_MIN = 2.0;
+const WARP_CHARGE_MAX = 14.0;
+const WARP_ENERGY_BASE = 10000; // need for the first jump...
+const WARP_ENERGY_STEP = 6000;  // ...plus this per system already visited
+const PROBE_SALVAGE = 60;       // hull value a sacrificed probe adds on top of its cargo
+
+// Sacrifice fitness: each trait relative to the swarm average, weighted.
+// The lowest-scoring 10% of AI probes are sacrificed at each warp.
+const FIT_W_HARVEST = 0.6;
+const FIT_W_SPEED = 0.25;
+const FIT_W_ACCEL = 0.15;
+const WARP_DURATION = 1.4;      // jump effect; system swaps at the midpoint
+
+// Resource claims: score = d2 * (1 + CLAIM_PENALTY * claims)^2
+const CLAIM_PENALTY = 0.75;
+
+// DNA tint (harvest trait): blue = low, pink = high
+const TINT_BUCKETS = 6;
+const TINT_HARVEST_LO = 14;
+const TINT_HARVEST_HI = 34;
+const TINT_LO = [70, 130, 255];
+const TINT_HI = [255, 110, 200];
+
+const TINTS = Array.from({ length: TINT_BUCKETS }, (_, i) => {
+  const t = i / (TINT_BUCKETS - 1);
+  return [0, 1, 2].map((c) =>
+    Math.round(TINT_LO[c] + (TINT_HI[c] - TINT_LO[c]) * t)
+  );
+});
+
+const TINT_CSS = TINTS.map(
+  (c) => `rgba(${c[0]}, ${c[1]}, ${c[2]}, 0.67)`
+);
+
+function harvestBucket(h) {
+  const t = (h - TINT_HARVEST_LO) / (TINT_HARVEST_HI - TINT_HARVEST_LO);
+  return Math.max(
+    0,
+    Math.min(TINT_BUCKETS - 1, Math.round(t * (TINT_BUCKETS - 1)))
+  );
+}
 
 // AI Radar
 const RADAR_RANGE = 1000;
@@ -46,6 +87,10 @@ const RADAR_COOLDOWN_MIN = 0.85;
 const RADAR_COOLDOWN_MAX = 1.55;
 const WANDER_MIN = 0.6;
 const WANDER_MAX = 2.4;
+
+// Player radar visuals (the ping itself is the AI's radarPing)
+const RADAR_WAVE_TIME = 0.55; // seconds for the sweep ring to reach full range
+const RADAR_COLOR = [120, 255, 140];
 
 // Harvest contact distance
 const TOUCH_PAD = 6;
@@ -73,10 +118,10 @@ let harvestCellNeighbors = null;
 const FIXED_DT = 1 / 50;
 const MAX_STEPS_PER_FRAME = 5;
 let simAcc = 0;
+let simTime = 0; // drives visual pulses so they freeze on pause
 
 // Drawing budgets
 const LOD_SIMPLIFY_AT = 2500;
-const LOD_DOWNSAMPLE_AT = 9000;
 const DRAW_MARGIN = 120;
 
 let master = {
@@ -86,6 +131,24 @@ let master = {
   sacrificed: 0,
   toSacrifice: 0,
   warpMachine: null,
+  warpEnergy: 0,
+  chargeTime: WARP_CHARGE_TIME,
+  energyNeed: WARP_ENERGY_BASE,
+  warpSwapped: false,
+};
+
+// Cached AI DNA stats for the HUD (refreshed every few frames)
+let swarmStats = null;
+
+// Player radar: same ping, range, cooldown and scoring as the AI.
+// The lock does NOT claim the resource, so the player's radar never
+// changes where the AI swarm goes.
+let playerRadar = {
+  visible: true,   // V toggles visuals; pinging continues either way
+  cooldown: 0.3,
+  lock: -1,        // resource index picked by the last ping
+  pingAge: 99,     // seconds since the last ping (drives the sweep/blips)
+  contacts: [],    // flat [idx, dist, idx, dist, ...] from the last ping
 };
 
 function setup() {
@@ -116,7 +179,7 @@ function setup() {
 
 function draw() {
   if (paused) {
-    renderScene(0);
+    renderScene();
     hud();
     pausedOverlay();
     return;
@@ -146,13 +209,15 @@ function draw() {
     simAcc = 0;
   }
 
-  renderScene(FIXED_DT);
+  renderScene();
   hud();
 }
 
 // ---------------- Simulation ----------------
 
 function simStep(dt) {
+  simTime += dt;
+
   for (let i = 0; i < probes.length; i++) {
     probes[i].update(dt);
   }
@@ -169,11 +234,12 @@ function simStep(dt) {
 
   masterUpdate(dt);
   purgeSacrificed();
+  updatePlayerRadar(dt);
 }
 
 // ---------------- Rendering ----------------
 
-function renderScene(dt) {
+function renderScene() {
   if (!camFocus || camFocus.dead) {
     camFocus = player;
   }
@@ -188,10 +254,271 @@ function renderScene(dt) {
 
   drawStarfield(cam.x, cam.y);
   drawResources(cam.x, cam.y);
-  drawMasterMarkers(cam.x, cam.y, dt);
+  drawPlayerRadar(cam.x, cam.y);
+  drawMasterMarkers(cam.x, cam.y);
   drawProbes(cam.x, cam.y);
 
   pop();
+
+  drawRadarEdgeArrow(cam.x, cam.y);
+  drawWarpOverlay();
+}
+
+// ---------------- Player radar ----------------
+
+function updatePlayerRadar(dt) {
+  const R = playerRadar;
+
+  R.pingAge += dt;
+
+  // Same rule as the AI: radar only runs while the swarm is harvesting
+  if (master.state !== "NORMAL") {
+    R.lock = -1;
+    R.contacts.length = 0;
+    R.cooldown = rand(0.2, 0.6); // ping soon after the warp
+    return;
+  }
+
+  if (R.lock >= 0) {
+    const r = resources[R.lock];
+
+    if (!r || r.amt <= 0.001) {
+      R.lock = -1;
+    }
+  }
+
+  R.cooldown -= dt;
+
+  if (R.cooldown > 0) return;
+
+  R.cooldown = rand(RADAR_COOLDOWN_MIN, RADAR_COOLDOWN_MAX);
+  R.contacts.length = 0;
+  R.lock = player.radarPing(R.contacts);
+  R.pingAge = 0;
+}
+
+// Current sweep radius; contacts light up once the wave passes them
+function radarWaveRadius() {
+  const t = playerRadar.pingAge / RADAR_WAVE_TIME;
+
+  return t >= 1 ? RADAR_RANGE : RADAR_RANGE * t;
+}
+
+function drawPlayerRadar(camX, camY) {
+  const R = playerRadar;
+
+  if (!R.visible || master.state !== "NORMAL") return;
+
+  const [cr, cg, cb] = RADAR_COLOR;
+  const px = wrapDeltaFast(player.x - camX, WORLD.w);
+  const py = wrapDeltaFast(player.y - camY, WORLD.h);
+  const px1 = 1 / zoom; // one screen pixel in world units
+
+  noFill();
+
+  // Range boundary
+  stroke(cr, cg, cb, 30);
+  strokeWeight(1.5 * px1);
+  circle(px, py, RADAR_RANGE * 2);
+
+  // Sweep ring
+  const waveR = radarWaveRadius();
+
+  if (R.pingAge < RADAR_WAVE_TIME) {
+    const t = R.pingAge / RADAR_WAVE_TIME;
+
+    noStroke();
+    fill(cr, cg, cb, 14 * (1 - t));
+    circle(px, py, waveR * 2);
+
+    noFill();
+    stroke(cr, cg, cb, 170 * (1 - t * t));
+    strokeWeight(3 * px1);
+    circle(px, py, waveR * 2);
+  }
+
+  // Contact blips: flash when the wave reaches them, then fade to a dim echo
+  strokeWeight(1.5 * px1);
+
+  for (let j = 0; j < R.contacts.length; j += 2) {
+    const idx = R.contacts[j];
+    const d = R.contacts[j + 1];
+    const r = resources[idx];
+
+    if (!r || r.amt <= 0.001 || idx === R.lock) continue;
+    if (d > waveR) continue;
+
+    const since = R.pingAge - (d / RADAR_RANGE) * RADAR_WAVE_TIME;
+    const a = 45 + 190 * Math.exp(-since * 2.5);
+
+    const rx = wrapDeltaFast(r.x - camX, WORLD.w);
+    const ry = wrapDeltaFast(r.y - camY, WORLD.h);
+
+    stroke(cr, cg, cb, a);
+    circle(rx, ry, r.radius * 2 + 12);
+  }
+
+  // Lock-on: dashed guide line, rotating brackets, readout
+  if (R.lock < 0) return;
+
+  const r = resources[R.lock];
+  const d = distWrapped(player.x, player.y, r.x, r.y);
+
+  if (d > waveR && R.pingAge < RADAR_WAVE_TIME) return; // not revealed yet
+
+  const rx = wrapDeltaFast(r.x - camX, WORLD.w);
+  const ry = wrapDeltaFast(r.y - camY, WORLD.h);
+  const pulse = 0.5 + 0.5 * Math.sin(simTime * 6);
+
+  const ctx = drawingContext;
+
+  ctx.setLineDash([8 * px1, 10 * px1]);
+  stroke(cr, cg, cb, 70);
+  strokeWeight(1.5 * px1);
+  line(px, py, rx, ry);
+  ctx.setLineDash([]);
+
+  const size = r.radius + 14 + 4 * pulse;
+  const arm = 7 + r.radius * 0.35;
+
+  push();
+  translate(rx, ry);
+  rotate(simTime * 1.2);
+
+  stroke(cr, cg, cb, 200);
+  strokeWeight(2 * px1);
+
+  for (let q = 0; q < 4; q++) {
+    rotate(HALF_PI);
+    line(size, size, size - arm, size);
+    line(size, size, size, size - arm);
+  }
+
+  pop();
+
+  noStroke();
+  fill(cr, cg, cb, 220);
+  textSize(12 * px1);
+  textAlign(LEFT, CENTER);
+
+  const pct = (r.amt / r.maxAmt) * 100;
+
+  text(
+    `${r.kind === 0 ? "common" : "RICH"}  ${r.amt.toFixed(0)} (${pct.toFixed(0)}%)  ${d.toFixed(0)}u`,
+    rx + size + 8 * px1,
+    ry
+  );
+
+  textAlign(LEFT, BASELINE);
+}
+
+// Screen-edge arrow when the locked resource is off-screen
+function drawRadarEdgeArrow(camX, camY) {
+  const R = playerRadar;
+
+  if (!R.visible || master.state !== "NORMAL" || R.lock < 0) return;
+
+  const r = resources[R.lock];
+  const d = distWrapped(player.x, player.y, r.x, r.y);
+
+  if (d > radarWaveRadius()) return;
+
+  const vx = wrapDeltaFast(r.x - camX, WORLD.w) * zoom;
+  const vy = wrapDeltaFast(r.y - camY, WORLD.h) * zoom;
+
+  const m = 34;
+  const hw = width / 2 - m;
+  const hh = height / 2 - m;
+
+  if (Math.abs(vx) <= hw && Math.abs(vy) <= hh) return; // on screen
+
+  const k = Math.min(
+    hw / Math.max(Math.abs(vx), 1e-6),
+    hh / Math.max(Math.abs(vy), 1e-6)
+  );
+
+  const ax = width / 2 + vx * k;
+  const ay = height / 2 + vy * k;
+  const ang = Math.atan2(vy, vx);
+  const [cr, cg, cb] = RADAR_COLOR;
+
+  push();
+  resetMatrix();
+
+  translate(ax, ay);
+
+  push();
+  rotate(ang);
+  noStroke();
+  fill(cr, cg, cb, 210);
+  triangle(12, 0, -8, -8, -8, 8);
+  pop();
+
+  fill(cr, cg, cb, 220);
+  textSize(12);
+  textAlign(CENTER, CENTER);
+  text(`${d.toFixed(0)}u`, -Math.cos(ang) * 24, -Math.sin(ang) * 22);
+
+  pop();
+}
+
+// Hyperspace streaks + white-out, peaking at the system swap
+function drawWarpOverlay() {
+  if (master.state !== "WARP") return;
+
+  const k = constrain(master.t / WARP_DURATION, 0, 1);
+  const intensity = 1 - abs(2 * k - 1); // 0 -> 1 (swap) -> 0
+
+  push();
+  resetMatrix();
+
+  const cx = width / 2;
+  const cy = height / 2;
+  const maxR = Math.sqrt(cx * cx + cy * cy);
+  const len = maxR * (0.15 + 0.45 * intensity);
+
+  stroke(200, 230, 255, 210 * intensity);
+  strokeWeight(2);
+
+  for (let i = 0; i < 110; i++) {
+    const a = i * 2.39996; // golden-angle spread
+    const phase = (simTime * 1.8 + i * 0.137) % 1;
+    const r0 = maxR * phase;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+
+    line(cx + ca * r0, cy + sa * r0, cx + ca * (r0 + len), cy + sa * (r0 + len));
+  }
+
+  noStroke();
+  fill(235, 245, 255, 255 * intensity * intensity);
+  rect(0, 0, width, height);
+
+  pop();
+}
+
+// Batched dots, one canvas path per DNA tint bucket
+const _dotBuckets = TINTS.map(() => []);
+
+function flushDotBuckets(rad) {
+  const ctx = drawingContext;
+
+  for (let b = 0; b < TINT_BUCKETS; b++) {
+    const pts = _dotBuckets[b];
+
+    if (pts.length === 0) continue;
+
+    ctx.fillStyle = TINT_CSS[b];
+    ctx.beginPath();
+
+    for (let j = 0; j < pts.length; j += 2) {
+      ctx.moveTo(pts[j] + rad, pts[j + 1]);
+      ctx.arc(pts[j], pts[j + 1], rad, 0, TWO_PI);
+    }
+
+    ctx.fill();
+    pts.length = 0;
+  }
 }
 
 function drawStarfield(camX, camY) {
@@ -214,7 +541,7 @@ function drawStarfield(camX, camY) {
     }
 
     const tw =
-      0.55 + 0.45 * sin(frameCount * 0.02 + st.tw * 10);
+      0.55 + 0.45 * sin(simTime * 1.2 + st.tw * 10);
 
     const b = 140 + 100 * tw;
 
@@ -275,7 +602,7 @@ function drawResources(camX, camY) {
   }
 }
 
-function drawMasterMarkers(camX, camY, dt) {
+function drawMasterMarkers(camX, camY) {
   if (master.waypoint) {
     const dx = wrapDeltaFast(
       master.waypoint.x - camX,
@@ -287,7 +614,7 @@ function drawMasterMarkers(camX, camY, dt) {
       WORLD.h
     );
 
-    const pulse = 0.5 + 0.5 * sin(frameCount * 0.05);
+    const pulse = 0.5 + 0.5 * sin(simTime * 3.0);
     const r1 = 90 + 25 * pulse;
     const r2 = 150 + 35 * pulse;
 
@@ -311,28 +638,40 @@ function drawMasterMarkers(camX, camY, dt) {
   }
 
   if (master.warpMachine) {
-    master.warpMachine.update(dt);
     master.warpMachine.draw(camX, camY);
   }
 }
 
 function drawProbes(camX, camY) {
-  const halfW = width / (2 * zoom);
-  const halfH = height / (2 * zoom);
+  const halfW = width / (2 * zoom) + DRAW_MARGIN;
+  const halfH = height / (2 * zoom) + DRAW_MARGIN;
 
-  const total = probes.length;
-  const simplify = total >= LOD_SIMPLIFY_AT;
+  const simplify = probes.length >= LOD_SIMPLIFY_AT;
 
-  let drawEvery = 1;
+  // Large populations: batch every plain AI dot into ONE canvas path and
+  // fill it once, instead of thousands of p5 fill()/circle() calls.
+  // Fast enough that downsampling (and its flicker) is no longer needed.
+  if (simplify) {
+    for (let i = 0; i < probes.length; i++) {
+      const p = probes[i];
 
-  if (total >= LOD_DOWNSAMPLE_AT) {
-    drawEvery = 2;
+      if (p.dead || p.isPlayer || p.sacrificing || p === camFocus) {
+        continue;
+      }
+
+      const dx = wrapDeltaFast(p.x - camX, WORLD.w);
+      const dy = wrapDeltaFast(p.y - camY, WORLD.h);
+
+      if (abs(dx) > halfW || abs(dy) > halfH) continue;
+
+      _dotBuckets[p.tintBucket].push(dx, dy);
+    }
+
+    flushDotBuckets(2);
   }
 
-  if (total >= 20000) {
-    drawEvery = 3;
-  }
-
+  // Individually drawn: everything when small, otherwise only the
+  // player, the focused probe and sacrificing probes (they need beams).
   for (let i = 0; i < probes.length; i++) {
     const p = probes[i];
 
@@ -340,24 +679,12 @@ function drawProbes(camX, camY) {
 
     const mustDraw = p.isPlayer || p === camFocus;
 
-    if (
-      !mustDraw &&
-      drawEvery > 1 &&
-      i % drawEvery !== 0
-    ) {
-      continue;
-    }
+    if (simplify && !mustDraw && !p.sacrificing) continue;
 
     const dx = wrapDeltaFast(p.x - camX, WORLD.w);
     const dy = wrapDeltaFast(p.y - camY, WORLD.h);
 
-    if (
-      !mustDraw &&
-      (
-        abs(dx) > halfW + DRAW_MARGIN ||
-        abs(dy) > halfH + DRAW_MARGIN
-      )
-    ) {
+    if (!mustDraw && (abs(dx) > halfW || abs(dy) > halfH)) {
       continue;
     }
 
@@ -382,7 +709,7 @@ function hud() {
   noStroke();
 
   fill(0, 170);
-  rect(10, 10, 490, 166, 12);
+  rect(10, 10, 560, 202, 12); // tall enough for the controls line at y=200
 
   fill(255);
   textSize(14);
@@ -428,25 +755,76 @@ function hud() {
   fill(120, 255, 140, 200);
   rect(barX, barY, barW * t, barH, 6);
 
+  // Swarm DNA averages (AI only) - watch these drift between systems
+  if (!swarmStats || frameCount % 10 === 0) {
+    swarmStats = computeSwarmStats();
+  }
+
+  fill(200, 215, 255);
+  textSize(13);
+
+  text(
+    swarmStats
+      ? `Avg DNA  harvest ${swarmStats.harvest.toFixed(1)}   speed ${swarmStats.speed.toFixed(0)}   accel ${swarmStats.accel.toFixed(0)}   |   gen ${swarmStats.gen.toFixed(1)} (max ${swarmStats.maxGen})`
+      : "Avg DNA  (no AI probes yet)",
+    22,
+    154
+  );
+
+  textSize(14);
+
   const status = masterStatusLine();
 
   if (status) {
     fill(255, 230, 150);
-    text(status, 22, 154);
+    text(status, 22, 177);
   }
 
   fill(220);
   textSize(12);
 
   text(
-    "WASD/Arrows: thrust   Shift: boost   Space: replicate   Wheel: zoom   C: focus   P: pause",
+    "WASD/Arrows: thrust  Shift: boost  Space/R: replicate  Wheel: zoom  C: focus  V: radar  P: pause",
     22,
-    192
+    200
   );
 
   drawMinimap();
 
   pop();
+}
+
+function computeSwarmStats() {
+  let n = 0;
+  let h = 0;
+  let sp = 0;
+  let ac = 0;
+  let g = 0;
+  let maxGen = 0;
+
+  for (let i = 0; i < probes.length; i++) {
+    const p = probes[i];
+
+    if (p.isPlayer || p.dead) continue;
+
+    n++;
+    h += p.dna.harvest;
+    sp += p.dna.maxSpeed;
+    ac += p.dna.accel;
+    g += p.gen;
+
+    if (p.gen > maxGen) maxGen = p.gen;
+  }
+
+  if (n === 0) return null;
+
+  return {
+    harvest: h / n,
+    speed: sp / n,
+    accel: ac / n,
+    gen: g / n,
+    maxGen,
+  };
 }
 
 function masterStatusLine() {
@@ -468,14 +846,14 @@ function masterStatusLine() {
   }
 
   if (master.state === "BUILD") {
-    return `Master AI: BUILDING warp machine (sacrificed: ${master.sacrificed}/${master.toSacrifice})`;
+    return `Master AI: BUILDING warp   sacrificed ${master.sacrificed}/${master.toSacrifice}   energy ${master.warpEnergy.toFixed(0)}/${master.energyNeed}`;
   }
 
   if (master.state === "CHARGE") {
-    return `Master AI: WARP CHARGING (${max(
+    return `Master AI: WARP CHARGING ${max(
       0,
-      WARP_CHARGE_TIME - master.t
-    ).toFixed(1)}s)`;
+      master.chargeTime - master.t
+    ).toFixed(1)}s   energy ${master.warpEnergy.toFixed(0)}/${master.energyNeed}`;
   }
 
   if (master.state === "WARP") {
@@ -509,6 +887,56 @@ function drawMinimap() {
   const innerW = mw - 20;
   const innerH = mh - 20;
 
+  const maxDots = 2200;
+
+  // Renamed to avoid p5.js naming conflict
+  const minimapStep = max(
+    1,
+    floor((probes.length - 1) / maxDots)
+  );
+
+  // Batched by tint, same as drawProbes
+  for (
+    let i = 1;
+    i < probes.length;
+    i += minimapStep
+  ) {
+    const p = probes[i];
+
+    const px =
+      innerX + (p.x / WORLD.w) * innerW;
+
+    const py =
+      innerY + (p.y / WORLD.h) * innerH;
+
+    _dotBuckets[p.tintBucket].push(px, py);
+  }
+
+  flushDotBuckets(1.5);
+
+  // DNA tint legend under the minimap
+  {
+    const ly = y + mh + 8;
+    const sw = (mw - 20) / TINT_BUCKETS;
+
+    fill(0, 160);
+    rect(x, ly - 4, mw, 34, 8);
+
+    for (let b = 0; b < TINT_BUCKETS; b++) {
+      fill(TINTS[b][0], TINTS[b][1], TINTS[b][2]);
+      rect(x + 10 + b * sw, ly, sw, 8);
+    }
+
+    fill(210);
+    textSize(11);
+    textAlign(LEFT, BASELINE);
+    text(`harvest ${TINT_HARVEST_LO}`, x + 10, ly + 24);
+    textAlign(RIGHT, BASELINE);
+    text(`${TINT_HARVEST_HI}`, x + mw - 10, ly + 24);
+    textAlign(LEFT, BASELINE);
+  }
+
+  // Markers last so the swarm doesn't bury them
   if (master.waypoint) {
     const wx =
       innerX + (master.waypoint.x / WORLD.w) * innerW;
@@ -540,32 +968,14 @@ function drawMinimap() {
 
     fill(120, 255, 140);
     circle(px, py, 6);
-  }
 
-  const maxDots = 2200;
-
-  // Renamed to avoid p5.js naming conflict
-  const minimapStep = max(
-    1,
-    floor((probes.length - 1) / maxDots)
-  );
-
-  fill(140, 200, 255, 170);
-
-  for (
-    let i = 1;
-    i < probes.length;
-    i += minimapStep
-  ) {
-    const p = probes[i];
-
-    const px =
-      innerX + (p.x / WORLD.w) * innerW;
-
-    const py =
-      innerY + (p.y / WORLD.h) * innerH;
-
-    circle(px, py, 3);
+    if (playerRadar.visible) {
+      noFill();
+      stroke(120, 255, 140, 120);
+      strokeWeight(1);
+      circle(px, py, (RADAR_RANGE * 2 / WORLD.w) * innerW);
+      noStroke();
+    }
   }
 }
 
@@ -665,6 +1075,11 @@ function masterUpdate(dt) {
 
   master.t += dt;
 
+  // Animate in sim time, not per render frame (was frame-rate dependent)
+  if (master.warpMachine) {
+    master.warpMachine.update(dt);
+  }
+
   if (master.state === "RALLY") {
     const alive = probes.length;
     const arrived = countArrivedAtWaypointSq(RALLY_RADIUS2);
@@ -683,10 +1098,59 @@ function masterUpdate(dt) {
       startCharge();
     }
   } else if (master.state === "CHARGE") {
-    if (master.t >= WARP_CHARGE_TIME) {
-      performWarp();
+    if (master.t >= master.chargeTime) {
+      startWarp();
+    }
+  } else if (master.state === "WARP") {
+    // Swap systems at the white-out peak, then let the effect fade
+    if (!master.warpSwapped && master.t >= WARP_DURATION * 0.5) {
+      swapSystem();
+      master.warpSwapped = true;
+    }
+
+    if (master.t >= WARP_DURATION) {
+      master.state = "NORMAL";
+      master.t = 0;
     }
   }
+}
+
+// Circular mean of the swarm (correct across the wrap seam).
+// Each axis falls back to random if the swarm is spread evenly on it.
+function swarmCentroid() {
+  let cxs = 0;
+  let cxc = 0;
+  let cys = 0;
+  let cyc = 0;
+  let n = 0;
+
+  for (let i = 0; i < probes.length; i++) {
+    const p = probes[i];
+
+    if (p.dead) continue;
+
+    const ax = (p.x / WORLD.w) * TWO_PI;
+    const ay = (p.y / WORLD.h) * TWO_PI;
+
+    cxc += Math.cos(ax);
+    cxs += Math.sin(ax);
+    cyc += Math.cos(ay);
+    cys += Math.sin(ay);
+    n++;
+  }
+
+  const axisMean = (c, s, size) => {
+    if (n === 0 || Math.sqrt(c * c + s * s) / n < 0.05) {
+      return rand(0, size);
+    }
+
+    return wrap01Fast((Math.atan2(s, c) / TWO_PI) * size, size);
+  };
+
+  return {
+    x: axisMean(cxc, cxs, WORLD.w),
+    y: axisMean(cyc, cys, WORLD.h),
+  };
 }
 
 function startRally() {
@@ -695,14 +1159,14 @@ function startRally() {
   master.sacrificed = 0;
   master.toSacrifice = 0;
   master.warpMachine = null;
+  master.warpEnergy = 0;
 
-  master.waypoint = {
-    x: rand(0, WORLD.w),
-    y: rand(0, WORLD.h),
-  };
+  // Rally where the swarm already is, not a random spot up to ~17k away
+  master.waypoint = swarmCentroid();
 
   for (let i = 0; i < probes.length; i++) {
     probes[i].waypoint = master.waypoint;
+    probes[i].setTarget(-1); // release resource claims
   }
 }
 
@@ -710,6 +1174,11 @@ function startBuild() {
   master.state = "BUILD";
   master.t = 0;
   master.sacrificed = 0;
+  master.warpEnergy = 0;
+
+  // Later jumps cost more, so charge time stays meaningful as the swarm grows
+  master.energyNeed =
+    WARP_ENERGY_BASE + WARP_ENERGY_STEP * (systemIndex - 1);
 
   if (!master.waypoint) {
     master.waypoint = {
@@ -733,14 +1202,14 @@ function startBuild() {
     }
   }
 
-  // Sacrifice 10% of AI probes
+  // Sacrifice the weakest 10% of AI probes (by DNA fitness)
   const toSac = floor(ai.length * 0.10);
 
   master.toSacrifice = toSac;
 
   if (toSac <= 0) return;
 
-  selectKClosestInPlace(ai, toSac, master.waypoint);
+  selectKWorstInPlace(ai, toSac);
 
   for (let i = 0; i < toSac; i++) {
     ai[i].beginSacrifice(master.waypoint);
@@ -751,15 +1220,30 @@ function startCharge() {
   master.state = "CHARGE";
   master.t = 0;
 
+  // More sacrificed energy -> faster charge
+  master.chargeTime = constrain(
+    WARP_CHARGE_TIME * (master.energyNeed / max(master.warpEnergy, 1)),
+    WARP_CHARGE_MIN,
+    WARP_CHARGE_MAX
+  );
+
   if (master.warpMachine) {
     master.warpMachine.mode = "CHARGE";
   }
 }
 
-function performWarp() {
+function startWarp() {
   master.state = "WARP";
   master.t = 0;
+  master.warpSwapped = false;
 
+  if (master.warpMachine) {
+    master.warpMachine.mode = "WARP";
+  }
+}
+
+// State stays "WARP" until masterUpdate finishes the effect
+function swapSystem() {
   systemIndex += 1;
 
   spawnSystem();
@@ -782,6 +1266,7 @@ function performWarp() {
     p.vx = cos(av) * mv;
     p.vy = sin(av) * mv;
 
+    // Direct assignment: the old resources (and their claims) are gone
     p.target = -1;
     p.waypoint = null;
 
@@ -796,9 +1281,6 @@ function performWarp() {
 
   master.waypoint = null;
   master.warpMachine = null;
-
-  master.state = "NORMAL";
-  master.t = 0;
 
   camFocus = player;
 }
@@ -833,17 +1315,29 @@ function replicateCost() {
   return 100;
 }
 
-function selectKClosestInPlace(arr, k, wp) {
-  const wx = wp.x;
-  const wy = wp.y;
+// Moves the k least-fit probes to arr[0..k-1] (quickselect, O(n))
+function selectKWorstInPlace(arr, k) {
+  let mh = 0;
+  let ms = 0;
+  let ma = 0;
 
   for (let i = 0; i < arr.length; i++) {
-    const p = arr[i];
+    mh += arr[i].dna.harvest;
+    ms += arr[i].dna.maxSpeed;
+    ma += arr[i].dna.accel;
+  }
 
-    const dx = wrapDeltaFast(p.x - wx, WORLD.w);
-    const dy = wrapDeltaFast(p.y - wy, WORLD.h);
+  mh /= arr.length;
+  ms /= arr.length;
+  ma /= arr.length;
 
-    p._d2tmp = dx * dx + dy * dy;
+  for (let i = 0; i < arr.length; i++) {
+    const d = arr[i].dna;
+
+    arr[i]._key =
+      FIT_W_HARVEST * (d.harvest / mh) +
+      FIT_W_SPEED * (d.maxSpeed / ms) +
+      FIT_W_ACCEL * (d.accel / ma);
   }
 
   let left = 0;
@@ -852,7 +1346,7 @@ function selectKClosestInPlace(arr, k, wp) {
   while (true) {
     if (left >= right) return;
 
-    const pivotIndex = partitionByD2(
+    const pivotIndex = partitionByKey(
       arr,
       left,
       right,
@@ -869,15 +1363,15 @@ function selectKClosestInPlace(arr, k, wp) {
   }
 }
 
-function partitionByD2(arr, left, right, pivotIndex) {
-  const pivotValue = arr[pivotIndex]._d2tmp;
+function partitionByKey(arr, left, right, pivotIndex) {
+  const pivotValue = arr[pivotIndex]._key;
 
   swap(arr, pivotIndex, right);
 
   let storeIndex = left;
 
   for (let i = left; i < right; i++) {
-    if (arr[i]._d2tmp < pivotValue) {
+    if (arr[i]._key < pivotValue) {
       swap(arr, storeIndex, i);
       storeIndex++;
     }
@@ -956,6 +1450,7 @@ function makeResource(id, kind, clusters) {
       RESOURCE_BASE_R +
       sqrt(maxAmt) * (kind === 0 ? 0.52 : 0.62),
 
+    claims: 0, // AI probes currently targeting this
     active: false,
     activeIndex: -1,
     _arrIndex: -1,
@@ -1033,7 +1528,8 @@ class WarpMachine {
     if (dt <= 0) return;
 
     this.spin +=
-      dt * (this.mode === "CHARGE" ? 1.6 : 0.8);
+      dt *
+      (this.mode === "WARP" ? 4.0 : this.mode === "CHARGE" ? 1.6 : 0.8);
 
     this.pulse += dt * 2.2;
   }
@@ -1055,6 +1551,15 @@ class WarpMachine {
     strokeWeight(2);
 
     circle(dx, dy, 170 + 14 * pulse);
+
+    // Energy gauge: fills as sacrificed probes arrive (full = normal charge)
+    const frac = constrain(master.warpEnergy / master.energyNeed, 0, 1);
+
+    if (frac > 0) {
+      stroke(120, 220, 255, 200);
+      strokeWeight(5);
+      arc(dx, dy, 196, 196, -HALF_PI, -HALF_PI + TWO_PI * frac);
+    }
 
     noStroke();
 
@@ -1084,7 +1589,7 @@ class WarpMachine {
       255,
       240,
       200,
-      this.mode === "CHARGE" ? 150 : 100
+      this.mode === "BUILD" ? 100 : 150
     );
 
     strokeWeight(2);
@@ -1127,6 +1632,8 @@ class Probe {
     this.resources = isPlayer ? 0 : rand(0, 8);
 
     this.dna = dna;
+    this.gen = 0;
+    this.tintBucket = harvestBucket(dna.harvest);
 
     // AI state
     this.target = -1;
@@ -1259,12 +1766,12 @@ class Probe {
         const d2 = dx * dx + dy * dy;
 
         if (d2 > RADAR_RANGE2 * 3.2) {
-          this.target = -1;
+          this.setTarget(-1);
         }
 
         return;
       } else {
-        this.target = -1;
+        this.setTarget(-1);
       }
     }
 
@@ -1275,7 +1782,7 @@ class Probe {
       const foundIdx = this.radarPing();
 
       if (foundIdx >= 0) {
-        this.target = foundIdx;
+        this.setTarget(foundIdx);
 
         this.radarCooldown = rand(
           RADAR_COOLDOWN_MIN,
@@ -1308,14 +1815,35 @@ class Probe {
     clampVel(this, this.dna.maxSpeed);
   }
 
-  radarPing() {
+  // All target changes go through here so resource claim counts stay right
+  setTarget(idx) {
+    if (this.target === idx) return;
+
+    if (this.target >= 0) {
+      const old = resources[this.target];
+
+      if (old && old.claims > 0) {
+        old.claims--;
+      }
+    }
+
+    this.target = idx;
+
+    if (idx >= 0) {
+      resources[idx].claims++;
+    }
+  }
+
+  // contacts (optional): filled with [idx, dist, ...] for every resource in
+  // range. The AI never passes it; the player radar uses it for blips.
+  radarPing(contacts) {
     if (resourceActive.length <= 0) return -1;
 
     const ci = cellIndexForPos(this.x, this.y);
     const neigh = radarCellNeighbors[ci];
 
     let bestIdx = -1;
-    let bestD2 = Infinity;
+    let bestScore = Infinity;
 
     for (let n = 0; n < neigh.length; n++) {
       const cell = resGrid[neigh[n]];
@@ -1331,8 +1859,18 @@ class Probe {
 
         const d2 = dx * dx + dy * dy;
 
-        if (d2 <= RADAR_RANGE2 && d2 < bestD2) {
-          bestD2 = d2;
+        if (d2 > RADAR_RANGE2) continue;
+
+        if (contacts) {
+          contacts.push(ridx, Math.sqrt(d2));
+        }
+
+        // Already-claimed resources look farther away
+        const crowd = 1 + CLAIM_PENALTY * r.claims;
+        const score = d2 * crowd * crowd;
+
+        if (score < bestScore) {
+          bestScore = score;
           bestIdx = ridx;
         }
       }
@@ -1417,7 +1955,7 @@ class Probe {
           return;
         }
       } else {
-        this.target = -1;
+        this.setTarget(-1);
       }
     }
 
@@ -1477,7 +2015,7 @@ class Probe {
       deactivateResource(ridx);
 
       if (this.target === ridx) {
-        this.target = -1;
+        this.setTarget(-1);
       }
     }
   }
@@ -1522,6 +2060,7 @@ class Probe {
     const child = new Probe(cx, cy, false, childDNA);
 
     child.resources = CHILD_START_RES;
+    child.gen = this.gen + 1;
 
     const av = rand(0, TWO_PI);
     const mv = rand(30, 90);
@@ -1538,7 +2077,7 @@ class Probe {
     this.sacrificing = true;
     this.sacrificeT = rand(0.7, 1.25);
     this.waypoint = wp;
-    this.target = -1;
+    this.setTarget(-1);
   }
 
   sacrificeBehavior(dt) {
@@ -1619,22 +2158,11 @@ class Probe {
     ) {
       noStroke();
 
-      fill(
-        140,
-        200,
-        255,
-        this.sacrificing ? 110 : 170
-      );
+      const tc = TINTS[this.tintBucket];
+
+      fill(tc[0], tc[1], tc[2], this.sacrificing ? 110 : 170);
 
       circle(px, py, 4);
-
-      if (this === camFocus) {
-        noFill();
-        stroke(255, 230, 120, 160);
-        strokeWeight(2);
-
-        circle(px, py, r * 3.2);
-      }
 
       return;
     }
@@ -1643,13 +2171,15 @@ class Probe {
       ? map(this.sacrificeT, 0, 1.25, 0, 1, true)
       : 1;
 
+    const tc = TINTS[this.tintBucket];
+
     // Glow
     noStroke();
 
     if (this.isPlayer) {
       fill(120, 255, 140, 38 * fade);
     } else {
-      fill(140, 200, 255, 28 * fade);
+      fill(tc[0], tc[1], tc[2], 28 * fade);
     }
 
     circle(px, py, r * 4.0);
@@ -1663,7 +2193,7 @@ class Probe {
     if (this.isPlayer) {
       fill(120, 255, 140, 220 * fade);
     } else {
-      fill(140, 200, 255, 200 * fade);
+      fill(tc[0], tc[1], tc[2], 200 * fade);
     }
 
     stroke(255, 80 * fade);
@@ -1742,6 +2272,8 @@ function purgeSacrificed() {
 
     if (p.dead) {
       died++;
+      // Sacrificed probes feed the warp machine: cargo + hull salvage
+      master.warpEnergy += p.resources + PROBE_SALVAGE;
       continue;
     }
 
@@ -1769,11 +2301,10 @@ function keyPressed() {
     (key === " " || key === "r" || key === "R") &&
     !paused
   ) {
-    if (master.state !== "NORMAL") return;
-
     const cost = replicateCost();
 
     if (
+      master.state === "NORMAL" &&
       player.resources >= cost &&
       probes.length < HARD_PROBE_CAP
     ) {
@@ -1783,6 +2314,21 @@ function keyPressed() {
 
   if (key === "c" || key === "C") {
     cycleFocus();
+  }
+
+  if (key === "v" || key === "V") {
+    playerRadar.visible = !playerRadar.visible;
+  }
+
+  // Stop Space/arrows from scrolling the page under the canvas
+  if (
+    key === " " ||
+    keyCode === UP_ARROW ||
+    keyCode === DOWN_ARROW ||
+    keyCode === LEFT_ARROW ||
+    keyCode === RIGHT_ARROW
+  ) {
+    return false;
   }
 }
 
@@ -1824,9 +2370,8 @@ function cycleFocus() {
 }
 
 function mouseWheel(e) {
-  const factor = 1 - e.delta * 0.0012;
-
-  zoom *= factor;
+  // exp() keeps the factor positive even for big trackpad/line-mode deltas
+  zoom *= Math.exp(-e.delta * 0.0012);
   zoom = constrain(zoom, 0.35, 2.2);
 
   return false;
